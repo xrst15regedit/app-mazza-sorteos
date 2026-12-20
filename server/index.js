@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { solveSecretSanta } from './solver.js';
+import { startKeepAlive } from './keepAlive.js';
 import {
   createDraw,
   deleteDraw,
@@ -10,6 +11,8 @@ import {
   getParticipantByToken,
   getPublicDraw,
   getSavedReceipt,
+  getStorageStatus,
+  initStore,
   reshuffleDraw,
   revealParticipant,
   unlockParticipant,
@@ -24,9 +27,15 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 
-// Health check
+// Health check & keep-alive endpoint
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, brand: 'MazzaSorteos', version: '2.0.0' });
+  res.json({
+    ok: true,
+    brand: 'MazzaSorteos',
+    version: '2.1.0',
+    uptimeSeconds: Math.round(process.uptime()),
+    storage: getStorageStatus(),
+  });
 });
 
 // Validate exclusions feasibility in Step 2
@@ -48,9 +57,9 @@ app.post('/api/draws/validate-exclusions', (req, res) => {
 });
 
 // Create a new Secret Santa draw
-app.post('/api/draws', (req, res) => {
+app.post('/api/draws', async (req, res) => {
   try {
-    const draw = createDraw(req.body || {});
+    const draw = await createDraw(req.body || {});
     const adminView = getAdminDraw(draw.code, draw.adminToken);
     res.status(201).json(adminView);
   } catch (err) {
@@ -77,16 +86,20 @@ app.get('/api/draws/:code/participant/:token', (req, res) => {
 });
 
 // Reveal Secret Santa (one-time anti-cheat lock)
-app.post('/api/draws/:code/reveal', (req, res) => {
-  const { participantId, participantToken } = req.body || {};
-  const result = revealParticipant(req.params.code, { participantId, participantToken });
-  if (result.status !== 200) {
-    return res.status(result.status).json({
-      error: result.error,
-      alreadyRevealed: Boolean(result.alreadyRevealed),
-    });
+app.post('/api/draws/:code/reveal', async (req, res) => {
+  try {
+    const { participantId, participantToken } = req.body || {};
+    const result = await revealParticipant(req.params.code, { participantId, participantToken });
+    if (result.status !== 200) {
+      return res.status(result.status).json({
+        error: result.error,
+        alreadyRevealed: Boolean(result.alreadyRevealed),
+      });
+    }
+    res.json(result.data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Error interno al revelar.' });
   }
-  res.json(result.data);
 });
 
 // Retrieve saved receipt for the participant's own device
@@ -100,17 +113,21 @@ app.post('/api/draws/:code/receipt', (req, res) => {
 });
 
 // Save or update participant's gift wishlist / hints
-app.post('/api/draws/:code/wishlist', (req, res) => {
-  const { participantId, receiptToken, wishlist } = req.body || {};
-  const result = updateParticipantWishlist(req.params.code, {
-    participantId,
-    receiptToken,
-    wishlist,
-  });
-  if (result.status !== 200) {
-    return res.status(result.status).json({ error: result.error });
+app.post('/api/draws/:code/wishlist', async (req, res) => {
+  try {
+    const { participantId, receiptToken, wishlist } = req.body || {};
+    const result = await updateParticipantWishlist(req.params.code, {
+      participantId,
+      receiptToken,
+      wishlist,
+    });
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.json(result.data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Error al guardar lista de deseos.' });
   }
-  res.json(result.data);
 });
 
 // Organizer admin dashboard data
@@ -123,31 +140,47 @@ app.get('/api/draws/:code/admin/:adminToken', (req, res) => {
 });
 
 // Organizer unlock single participant
-app.post('/api/draws/:code/admin/:adminToken/unlock', (req, res) => {
-  const { participantId } = req.body || {};
-  const result = unlockParticipant(req.params.code, req.params.adminToken, participantId);
-  if (result.status !== 200) {
-    return res.status(result.status).json({ error: result.error });
+app.post('/api/draws/:code/admin/:adminToken/unlock', async (req, res) => {
+  try {
+    const { participantId } = req.body || {};
+    const result = await unlockParticipant(
+      req.params.code,
+      req.params.adminToken,
+      participantId
+    );
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.json(result.data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Error al desbloquear participante.' });
   }
-  res.json(result.data);
 });
 
 // Organizer reshuffle all assignments
-app.post('/api/draws/:code/admin/:adminToken/reshuffle', (req, res) => {
-  const result = reshuffleDraw(req.params.code, req.params.adminToken);
-  if (result.status !== 200) {
-    return res.status(result.status).json({ error: result.error });
+app.post('/api/draws/:code/admin/:adminToken/reshuffle', async (req, res) => {
+  try {
+    const result = await reshuffleDraw(req.params.code, req.params.adminToken);
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.json(result.data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Error al volver a sortear.' });
   }
-  res.json(result.data);
 });
 
 // Organizer delete draw
-app.delete('/api/draws/:code/admin/:adminToken', (req, res) => {
-  const result = deleteDraw(req.params.code, req.params.adminToken);
-  if (result.status !== 200) {
-    return res.status(result.status).json({ error: result.error });
+app.delete('/api/draws/:code/admin/:adminToken', async (req, res) => {
+  try {
+    const result = await deleteDraw(req.params.code, req.params.adminToken);
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Error al eliminar sorteo.' });
   }
-  res.json({ ok: true });
 });
 
 // Serve built frontend static files
@@ -162,6 +195,15 @@ if (fs.existsSync(DIST_DIR)) {
 }
 
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`MazzaSorteos v2.0 activo en http://localhost:${PORT}`);
-});
+
+initStore()
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`MazzaSorteos v2.1 activo en http://localhost:${PORT}`);
+      startKeepAlive(PORT);
+    });
+  })
+  .catch((err) => {
+    console.error('Error fatal al iniciar almacenamiento:', err);
+    process.exit(1);
+  });

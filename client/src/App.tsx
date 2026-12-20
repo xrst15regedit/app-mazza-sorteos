@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { HomePage } from './pages/HomePage';
 import { JoinPage } from './pages/JoinPage';
@@ -8,6 +8,13 @@ import { WheelPage } from './pages/WheelPage';
 import { QuickDrawPage } from './pages/QuickDrawPage';
 
 export const App: React.FC = () => {
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      fetch('/api/health?client=1').catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   return (
     <BrowserRouter>
       <Routes>

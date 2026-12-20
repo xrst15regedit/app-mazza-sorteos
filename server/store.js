@@ -10,7 +10,33 @@ const DATA_DIR = process.env.DATA_DIR
   : path.resolve(__dirname, '..', 'data');
 const DB_FILE = path.join(DATA_DIR, 'draws.json');
 
-function ensureStorage() {
+// Cloud persistence via GitHub REST API (Private Repo)
+const GITHUB_DB_TOKEN = (process.env.GITHUB_DB_TOKEN || '').trim();
+const GITHUB_DB_REPO = (process.env.GITHUB_DB_REPO || '').trim(); // e.g. "xrst15regedit/mazza-sorteos-db"
+const GITHUB_DB_PATH = (process.env.GITHUB_DB_PATH || 'draws.json').trim();
+
+let dbCache = { draws: {} };
+let remoteSha = null;
+let cloudSyncQueue = Promise.resolve();
+let cloudReady = false;
+let lastCloudSyncAt = null;
+let lastCloudError = null;
+
+export function isCloudStorageEnabled() {
+  return Boolean(GITHUB_DB_TOKEN && GITHUB_DB_REPO);
+}
+
+export function getStorageStatus() {
+  return {
+    mode: isCloudStorageEnabled() ? 'github-cloud' : 'local-disk',
+    cloudReady,
+    drawCount: Object.keys(dbCache.draws || {}).length,
+    lastCloudSyncAt,
+    hasCloudError: Boolean(lastCloudError),
+  };
+}
+
+function ensureLocalStorage() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -19,8 +45,8 @@ function ensureStorage() {
   }
 }
 
-function readDb() {
-  ensureStorage();
+function readLocalDb() {
+  ensureLocalStorage();
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
     const parsed = JSON.parse(raw);
@@ -30,14 +56,162 @@ function readDb() {
   }
 }
 
-function writeDb(db) {
-  ensureStorage();
+function writeLocalDb(db) {
+  ensureLocalStorage();
   const tmpFile = `${DB_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
   fs.renameSync(tmpFile, DB_FILE);
 }
 
-export function createDraw({
+function githubHeaders() {
+  return {
+    Authorization: `Bearer ${GITHUB_DB_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'MazzaSorteos-CloudStore/2.1',
+  };
+}
+
+function githubContentsUrl() {
+  return `https://api.github.com/repos/${GITHUB_DB_REPO}/contents/${GITHUB_DB_PATH}`;
+}
+
+async function fetchFromGitHub() {
+  const res = await fetch(githubContentsUrl(), {
+    method: 'GET',
+    headers: githubHeaders(),
+  });
+
+  if (res.status === 404) {
+    return { exists: false, sha: null, db: { draws: {} } };
+  }
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`GitHub GET falló (${res.status}): ${body.slice(0, 180)}`);
+  }
+
+  const payload = await res.json();
+  const rawJson = Buffer.from(payload.content || '', 'base64').toString('utf8');
+  const parsed = JSON.parse(rawJson);
+  const db = parsed && typeof parsed === 'object' && parsed.draws ? parsed : { draws: {} };
+  return { exists: true, sha: payload.sha, db };
+}
+
+async function pushToGitHubNow(snapshotJson) {
+  if (!isCloudStorageEnabled()) return;
+
+  const contentBase64 = Buffer.from(snapshotJson, 'utf8').toString('base64');
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const body = {
+      message: `sync: update draws (${new Date().toISOString()})`,
+      content: contentBase64,
+    };
+    if (remoteSha) {
+      body.sha = remoteSha;
+    }
+
+    const res = await fetch(githubContentsUrl(), {
+      method: 'PUT',
+      headers: githubHeaders(),
+      body: JSON.stringify(body),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      remoteSha = data?.content?.sha || remoteSha;
+      cloudReady = true;
+      lastCloudSyncAt = new Date().toISOString();
+      lastCloudError = null;
+      return;
+    }
+
+    // Handle SHA conflict (409 or 422) by refreshing remote SHA and merging draws
+    if ((res.status === 409 || res.status === 422) && attempt < 3) {
+      const latest = await fetchFromGitHub();
+      remoteSha = latest.sha;
+      // Merge remote draws that don't exist locally yet so nothing is lost
+      if (latest.db?.draws) {
+        for (const [k, v] of Object.entries(latest.db.draws)) {
+          if (!dbCache.draws[k] && !deletedCodes.has(k)) {
+            dbCache.draws[k] = v;
+          }
+        }
+      }
+      continue;
+    }
+
+    const errText = await res.text().catch(() => '');
+    throw new Error(`GitHub PUT falló (${res.status}): ${errText.slice(0, 180)}`);
+  }
+}
+
+const deletedCodes = new Set();
+
+function persistChanges() {
+  writeLocalDb(dbCache);
+  if (!isCloudStorageEnabled()) {
+    return Promise.resolve();
+  }
+
+  const snapshot = JSON.stringify(dbCache, null, 2);
+  cloudSyncQueue = cloudSyncQueue
+    .then(() => pushToGitHubNow(snapshot))
+    .catch((err) => {
+      lastCloudError = err?.message || String(err);
+      console.error('[CloudStore] Error sincronizando con GitHub:', lastCloudError);
+    });
+
+  return cloudSyncQueue;
+}
+
+/**
+ * Loads all draws from permanent Cloud Storage (if configured) or local disk on startup.
+ */
+export async function initStore() {
+  const localDb = readLocalDb();
+
+  if (!isCloudStorageEnabled()) {
+    dbCache = localDb;
+    console.log(
+      `[Store] Modo disco local (${Object.keys(dbCache.draws).length} sorteos cargados).`
+    );
+    return;
+  }
+
+  try {
+    const remote = await fetchFromGitHub();
+    if (remote.exists) {
+      remoteSha = remote.sha;
+      dbCache = {
+        draws: {
+          ...(localDb.draws || {}),
+          ...(remote.db.draws || {}),
+        },
+      };
+      writeLocalDb(dbCache);
+      cloudReady = true;
+      lastCloudSyncAt = new Date().toISOString();
+      console.log(
+        `[CloudStore] Conectado a ${GITHUB_DB_REPO} (${
+          Object.keys(dbCache.draws).length
+        } sorteos permanentes restaurados).`
+      );
+    } else {
+      dbCache = localDb;
+      await pushToGitHubNow(JSON.stringify(dbCache, null, 2));
+      console.log(`[CloudStore] Inicializado archivo ${GITHUB_DB_PATH} en ${GITHUB_DB_REPO}.`);
+    }
+  } catch (err) {
+    lastCloudError = err?.message || String(err);
+    console.error('[CloudStore] Falló carga inicial, usando respaldo local:', lastCloudError);
+    dbCache = localDb;
+  }
+}
+
+export async function createDraw({
   participants,
   exclusions = {},
   organizer,
@@ -107,9 +281,8 @@ export function createDraw({
     p.assignedToName = idToName.get(assignedId);
   }
 
-  const db = readDb();
   let code = generateCode(12);
-  while (db.draws[code]) {
+  while (dbCache.draws[code]) {
     code = generateCode(12);
   }
 
@@ -127,14 +300,14 @@ export function createDraw({
     participants: participantObjs,
   };
 
-  db.draws[code] = draw;
-  writeDb(db);
+  deletedCodes.delete(code);
+  dbCache.draws[code] = draw;
+  await persistChanges();
   return draw;
 }
 
 export function getPublicDraw(code) {
-  const db = readDb();
-  const draw = db.draws[code];
+  const draw = dbCache.draws[code];
   if (!draw) return null;
 
   return {
@@ -158,8 +331,7 @@ export function getPublicDraw(code) {
 }
 
 export function getParticipantByToken(code, participantToken) {
-  const db = readDb();
-  const draw = db.draws[code];
+  const draw = dbCache.draws[code];
   if (!draw) return null;
 
   const participant = draw.participants.find((p) => p.token === participantToken);
@@ -209,9 +381,8 @@ function buildRevealPayload(draw, participant) {
   };
 }
 
-export function revealParticipant(code, { participantId, participantToken }) {
-  const db = readDb();
-  const draw = db.draws[code];
+export async function revealParticipant(code, { participantId, participantToken }) {
+  const draw = dbCache.draws[code];
   if (!draw) {
     return { status: 404, error: 'No encontramos este sorteo. Verifica el enlace.' };
   }
@@ -237,7 +408,7 @@ export function revealParticipant(code, { participantId, participantToken }) {
   }
   participant.revealed = true;
   participant.revealedAt = new Date().toISOString();
-  writeDb(db);
+  await persistChanges();
 
   return {
     status: 200,
@@ -246,8 +417,7 @@ export function revealParticipant(code, { participantId, participantToken }) {
 }
 
 export function getSavedReceipt(code, { participantId, receiptToken }) {
-  const db = readDb();
-  const draw = db.draws[code];
+  const draw = dbCache.draws[code];
   if (!draw) {
     return { status: 404, error: 'Sorteo no encontrado.' };
   }
@@ -266,9 +436,8 @@ export function getSavedReceipt(code, { participantId, receiptToken }) {
   };
 }
 
-export function updateParticipantWishlist(code, { participantId, receiptToken, wishlist }) {
-  const db = readDb();
-  const draw = db.draws[code];
+export async function updateParticipantWishlist(code, { participantId, receiptToken, wishlist }) {
+  const draw = dbCache.draws[code];
   if (!draw) {
     return { status: 404, error: 'Sorteo no encontrado.' };
   }
@@ -278,7 +447,7 @@ export function updateParticipantWishlist(code, { participantId, receiptToken, w
   }
 
   participant.wishlist = String(wishlist || '').trim().slice(0, 300);
-  writeDb(db);
+  await persistChanges();
   return {
     status: 200,
     data: {
@@ -289,8 +458,7 @@ export function updateParticipantWishlist(code, { participantId, receiptToken, w
 }
 
 export function getAdminDraw(code, adminToken) {
-  const db = readDb();
-  const draw = db.draws[code];
+  const draw = dbCache.draws[code];
   if (!draw || draw.adminToken !== adminToken) return null;
 
   const idToName = new Map(draw.participants.map((p) => [p.id, p.name]));
@@ -317,9 +485,8 @@ export function getAdminDraw(code, adminToken) {
   };
 }
 
-export function unlockParticipant(code, adminToken, participantId) {
-  const db = readDb();
-  const draw = db.draws[code];
+export async function unlockParticipant(code, adminToken, participantId) {
+  const draw = dbCache.draws[code];
   if (!draw || draw.adminToken !== adminToken) {
     return { status: 403, error: 'No autorizado para administrar este sorteo.' };
   }
@@ -332,13 +499,12 @@ export function unlockParticipant(code, adminToken, participantId) {
   participant.revealed = false;
   participant.revealedAt = null;
   participant.receiptToken = generateToken('rcpt');
-  writeDb(db);
+  await persistChanges();
   return { status: 200, data: getAdminDraw(code, adminToken) };
 }
 
-export function reshuffleDraw(code, adminToken) {
-  const db = readDb();
-  const draw = db.draws[code];
+export async function reshuffleDraw(code, adminToken) {
+  const draw = dbCache.draws[code];
   if (!draw || draw.adminToken !== adminToken) {
     return { status: 403, error: 'No autorizado para administrar este sorteo.' };
   }
@@ -365,17 +531,17 @@ export function reshuffleDraw(code, adminToken) {
     p.receiptToken = generateToken('rcpt');
   }
 
-  writeDb(db);
+  await persistChanges();
   return { status: 200, data: getAdminDraw(code, adminToken) };
 }
 
-export function deleteDraw(code, adminToken) {
-  const db = readDb();
-  const draw = db.draws[code];
+export async function deleteDraw(code, adminToken) {
+  const draw = dbCache.draws[code];
   if (!draw || draw.adminToken !== adminToken) {
     return { status: 403, error: 'No autorizado para eliminar este sorteo.' };
   }
-  delete db.draws[code];
-  writeDb(db);
+  deletedCodes.add(code);
+  delete dbCache.draws[code];
+  await persistChanges();
   return { status: 200, ok: true };
 }
