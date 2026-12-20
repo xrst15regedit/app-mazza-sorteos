@@ -13,8 +13,9 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ url, title = 'MazzaSorteos
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(url, {
-      width: 220,
-      margin: 1,
+      width: 250,
+      margin: 2,
+      errorCorrectionLevel: 'L',
       color: {
         dark: '#0F172A',
         light: '#FFFFFF',
@@ -46,8 +47,8 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ url, title = 'MazzaSorteos
         <img
           src={dataUrl}
           alt="Código QR del sorteo"
-          width={185}
-          height={185}
+          width={210}
+          height={210}
           style={{ display: 'block', borderRadius: 8 }}
         />
       </div>
